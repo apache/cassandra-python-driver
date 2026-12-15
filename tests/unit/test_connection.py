@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import unittest
+import logging
 from io import BytesIO
 import time
 from threading import Lock
@@ -488,3 +489,65 @@ class DefaultEndPointTest(unittest.TestCase):
             DefaultEndPoint('10.0.0.1', 3232).resolve(),
             ('10.0.0.1', 3232)
         )
+
+
+class DecodeErrorLoggingTest(unittest.TestCase):
+    """
+    CASSPYTHON-36: when a response fails to decode, the error log must not
+    contain the raw connection read buffer or the response body.
+    """
+
+    # the non-ASCII byte makes the repr() check differ from a plain decode
+    buffer_marker = b'SECRET-ROW-DATA\xff-from-another-stream'
+    body_marker = b'SECRET-BODY\xff-of-this-response'
+
+    def make_connection(self):
+        c = Connection(DefaultEndPoint('1.2.3.4'))
+        c._socket = Mock()
+        c._socket.send.side_effect = lambda x: len(x)
+        return c
+
+    def assert_marker_not_logged(self, marker, formatted):
+        # catches the bytes if they were logged decoded as text ...
+        self.assertNotIn(marker.decode('latin-1'), formatted)
+        # ... or logged with repr()/str(), where the non-ASCII byte is escaped
+        self.assertNotIn(repr(marker)[2:-1], formatted)
+
+    def test_decode_error_does_not_log_read_buffer(self):
+        c = self.make_connection()
+        callback = Mock()
+        decoder = Mock(side_effect=ValueError("decode failed"))
+        c._requests[3] = (callback, decoder, None)
+
+        # bytes from this and later frames sitting in the raw read buffer
+        c._iobuf.write(self.buffer_marker)
+
+        body = b"\x00\x01" + self.body_marker + b"\x02\x03"
+        header = _Frame(version=4, flags=0, stream=3,
+                        opcode=SupportedMessage.opcode,
+                        body_offset=9, end_pos=9 + len(body))
+
+        with self.assertLogs('cassandra.connection', level='DEBUG') as logs:
+            c.process_msg(header, body)
+
+        error_records = [r for r in logs.records if r.levelno >= logging.ERROR]
+        self.assertTrue(error_records)
+        for record in logs.records:
+            formatted = logging.Formatter().format(record)
+            self.assert_marker_not_logged(self.buffer_marker, formatted)
+            self.assert_marker_not_logged(self.body_marker, formatted)
+
+        decode_errors = [r for r in error_records
+                         if r.getMessage().startswith(
+                             "Error decoding response from Cassandra.")]
+        self.assertEqual(len(decode_errors), 1)
+        message = decode_errors[0].getMessage()
+        self.assertIn("stream(3)", message)
+        body_len = header.end_pos - header.body_offset
+        self.assertIn("len(%d)" % body_len, message)
+
+        # the error is still reported to the caller and the connection is
+        # marked defunct
+        callback.assert_called_once_with(ANY)
+        self.assertIsInstance(callback.call_args[0][0], ValueError)
+        self.assertTrue(c.is_defunct)

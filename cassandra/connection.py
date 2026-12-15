@@ -1271,8 +1271,7 @@ class Connection(object):
             response = decoder(header.version, self.user_type_map, stream_id,
                                header.flags, header.opcode, body, self.decompressor, result_metadata)
         except Exception as exc:
-            log.exception("Error decoding response from Cassandra. "
-                          "%s; buffer: %r", header, self._iobuf.getvalue())
+            log.exception("Error decoding response from Cassandra. %s", header)
             if callback is not None:
                 callback(exc)
             self.defunct(exc)
