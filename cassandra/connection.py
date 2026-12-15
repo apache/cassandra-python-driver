@@ -1272,7 +1272,7 @@ class Connection(object):
                                header.flags, header.opcode, body, self.decompressor, result_metadata)
         except Exception as exc:
             log.exception("Error decoding response from Cassandra. "
-                          "%s; buffer: %r", header, self._iobuf.getvalue())
+                          "%s; body length: %d", header, len(body))
             if callback is not None:
                 callback(exc)
             self.defunct(exc)

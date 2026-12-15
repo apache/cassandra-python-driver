@@ -488,3 +488,57 @@ class DefaultEndPointTest(unittest.TestCase):
             DefaultEndPoint('10.0.0.1', 3232).resolve(),
             ('10.0.0.1', 3232)
         )
+
+
+class DecodeErrorLoggingTest(unittest.TestCase):
+    """
+    CASSPYTHON-36: when a response fails to decode, the error log must not
+    contain the raw connection read buffer.
+    """
+
+    marker = b'SECRET-ROW-DATA-from-another-stream'
+
+    def make_connection(self):
+        c = Connection(DefaultEndPoint('1.2.3.4'))
+        c._socket = Mock()
+        c._socket.send.side_effect = lambda x: len(x)
+        return c
+
+    def test_decode_error_does_not_log_read_buffer(self):
+        import logging
+        c = self.make_connection()
+        callback = Mock()
+        decoder = Mock(side_effect=ValueError("decode failed"))
+        c._requests[3] = (callback, decoder, None)
+
+        # bytes from this and later frames sitting in the raw read buffer
+        c._iobuf.write(self.marker)
+
+        body = b"\x00\x01\x02\x03\x04"
+        header = _Frame(version=4, flags=0, stream=3,
+                        opcode=SupportedMessage.opcode,
+                        body_offset=9, end_pos=9 + len(body))
+
+        with self.assertLogs('cassandra.connection', level='DEBUG') as logs:
+            c.process_msg(header, body)
+
+        error_records = [r for r in logs.records if r.levelno >= logging.ERROR]
+        self.assertTrue(error_records)
+        for record in logs.records:
+            formatted = logging.Formatter().format(record)
+            self.assertNotIn(self.marker.decode(), formatted)
+            self.assertNotIn(repr(self.marker)[2:-1], formatted)
+
+        decode_errors = [r for r in error_records
+                         if r.getMessage().startswith(
+                             "Error decoding response from Cassandra.")]
+        self.assertEqual(len(decode_errors), 1)
+        message = decode_errors[0].getMessage()
+        self.assertIn("stream(3)", message)
+        self.assertIn("body length: %d" % len(body), message)
+
+        # the error is still reported to the caller and the connection is
+        # marked defunct
+        callback.assert_called_once_with(ANY)
+        self.assertIsInstance(callback.call_args[0][0], ValueError)
+        self.assertTrue(c.is_defunct)
